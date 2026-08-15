@@ -918,6 +918,23 @@ where
     /// older blocks, since the map was cleared here). A stream whose application emits nothing
     /// stays dropped and is effectively closed: it won't be summarized again unless it
     /// publishes new events.
+    ///
+    /// # Failure handling ([#6492](https://github.com/linera-io/linera-protocol/issues/6492))
+    ///
+    /// Pre-checkpoint anchors are cleared *before* summaries run, so a failed summary still
+    /// closes the stream (same outcome as emitting nothing).
+    ///
+    /// Failures from an application's summary code must not abort the checkpoint. We use
+    /// [`ExecutionError::is_local`] as the existing taxonomy:
+    /// - non-local errors (`UserError`, `WasmError`, `EvmError`, fuel/limit, …) are logged and
+    ///   skipped so a bad app cannot block checkpointing;
+    /// - local errors (`ViewError`, `InternalError`, `MissingRuntimeResponse`, …) still
+    ///   propagate, because they indicate a broken node/storage rather than app logic.
+    ///
+    /// User actions are not isolated transactions inside a block. If an app mutates state or
+    /// emits events and then fails, those already-applied side effects remain when the failure
+    /// is non-local and the checkpoint continues. Callers should treat that like a partial
+    /// summary that still closed the pre-checkpoint history.
     async fn summarize_events_at_checkpoint(
         &mut self,
         context: OperationContext,
@@ -955,13 +972,27 @@ where
 
         let process_context = ProcessStreamsContext::from(context);
         for (application_id, updates) in updates_by_app {
-            self.run_user_action(
-                application_id,
-                UserAction::SummarizeEvents(process_context, updates),
-                None,
-                None,
-            )
-            .await?;
+            // See the failure-handling note on this method: non-local app failures are
+            // skipped; local node/storage failures still abort the checkpoint.
+            match self
+                .run_user_action(
+                    application_id,
+                    UserAction::SummarizeEvents(process_context, updates),
+                    None,
+                    None,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(error) if error.is_local() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(
+                        %application_id,
+                        %error,
+                        "Failed to summarize application events; continuing checkpoint"
+                    );
+                }
+            }
         }
         Ok(())
     }

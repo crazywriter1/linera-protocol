@@ -37,8 +37,6 @@ use linera_views::{
 };
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use crate::test_utils::SystemExecutionState;
 use crate::{
     committee::Committee, util::OracleResponseExt as _, ApplicationDescription, ApplicationId,
     ExecutionError, ExecutionRuntimeContext, MessageContext, MessageKind, OperationContext,

@@ -3,15 +3,24 @@
 
 use std::collections::BTreeMap;
 
-use linera_base::data_types::{Blob, BlockHeight, Bytecode};
+use linera_base::{
+    data_types::{Amount, Blob, BlockHeight, Bytecode},
+    identifiers::{GenericApplicationId, StreamId, StreamName},
+};
 #[cfg(with_testing)]
 use linera_base::vm::VmRuntime;
-use linera_views::context::MemoryContext;
+use linera_views::{
+    batch::Batch, context::MemoryContext, store::WritableKeyValueStore as _, views::View as _,
+};
 
 use super::*;
 use crate::{
-    test_utils::dummy_chain_description, ExecutionStateView, Message, MessageContext,
-    PreparedCheckpoint, TestExecutionRuntimeContext,
+    execution_state_actor::ExecutionStateActor,
+    test_utils::{
+        dummy_chain_description, ExpectedCall, RegisterMockApplication, SystemExecutionState,
+    },
+    ExecutionError, ExecutionStateView, Message, MessageContext, Operation, PreparedCheckpoint,
+    ResourceController, TestExecutionRuntimeContext, TransactionTracker,
 };
 
 /// Returns an execution state view and a matching operation context, for epoch 1, with root
@@ -429,6 +438,106 @@ async fn execute_checkpoint_rejects_chain_with_published_events() -> anyhow::Res
     assert!(matches!(
         result,
         Err(crate::ExecutionError::CheckpointPreconditionFailed(_))
+    ));
+    Ok(())
+}
+
+/// Persists pending view changes so `prepare_checkpoint` can dump storage content.
+async fn persist_view(
+    view: &mut ExecutionStateView<MemoryContext<TestExecutionRuntimeContext>>,
+) -> anyhow::Result<()> {
+    let mut batch = Batch::new();
+    view.pre_save(&mut batch)?;
+    view.context().store().write_batch(batch).await?;
+    view.post_save();
+    Ok(())
+}
+
+/// Builds a view with one mock app that owns a prior user event stream, ready for checkpointing.
+async fn view_with_user_stream_for_checkpoint(
+    summarize_result: Result<(), ExecutionError>,
+) -> anyhow::Result<(
+    ExecutionStateView<MemoryContext<TestExecutionRuntimeContext>>,
+    OperationContext,
+    crate::ApplicationId,
+)> {
+    let description = dummy_chain_description(0);
+    let mut state = SystemExecutionState {
+        description: Some(description.clone()),
+        balance: Amount::from_tokens(100),
+        ..SystemExecutionState::default()
+    };
+    let (application_id, mock_application, _) = state.register_mock_application(0).await?;
+    mock_application.expect_call(ExpectedCall::summarize_events(move |_runtime, _updates| {
+        summarize_result
+    }));
+
+    let mut view = state.into_view().await;
+    let stream_id = StreamId {
+        application_id: GenericApplicationId::User(application_id),
+        stream_name: StreamName(b"events".to_vec()),
+    };
+    view.previous_event_blocks
+        .insert(&stream_id, BlockHeight::from(0))?;
+    persist_view(&mut view).await?;
+
+    let context = OperationContext {
+        chain_id: ChainId::from(&description),
+        authenticated_owner: None,
+        height: BlockHeight::from(1),
+        round: Some(0),
+        timestamp: Default::default(),
+    };
+    Ok((view, context, application_id))
+}
+
+async fn execute_checkpoint_operation(
+    view: &mut ExecutionStateView<MemoryContext<TestExecutionRuntimeContext>>,
+    context: OperationContext,
+) -> Result<(), ExecutionError> {
+    let blobs = view.prepare_checkpoint(u64::MAX).await?;
+    let mut txn_tracker = TransactionTracker::default();
+    txn_tracker.set_prepared_checkpoint(PreparedCheckpoint {
+        blobs,
+        origin_cursors: Vec::new(),
+        inbox_cursors: Vec::new(),
+        outbox_block_hashes: Vec::new(),
+    });
+    let mut controller = ResourceController::default();
+    ExecutionStateActor::new(view, &mut txn_tracker, &mut controller)
+        .execute_operation(context, Operation::system(SystemOperation::Checkpoint))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_continues_when_summarize_events_returns_user_error() -> anyhow::Result<()> {
+    let (mut view, context, _) =
+        view_with_user_stream_for_checkpoint(Err(ExecutionError::UserError(
+            "summarize failed".into(),
+        )))
+        .await?;
+
+    execute_checkpoint_operation(&mut view, context).await?;
+
+    assert!(
+        view.previous_event_blocks.indices().await?.is_empty(),
+        "failed summary must still clear pre-checkpoint anchors"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_fails_when_summarize_events_returns_local_error() -> anyhow::Result<()> {
+    let (mut view, context, _) =
+        view_with_user_stream_for_checkpoint(Err(ExecutionError::InternalError(
+            "local storage broken",
+        )))
+        .await?;
+
+    let result = execute_checkpoint_operation(&mut view, context).await;
+    assert!(matches!(
+        result,
+        Err(ExecutionError::InternalError("local storage broken"))
     ));
     Ok(())
 }
